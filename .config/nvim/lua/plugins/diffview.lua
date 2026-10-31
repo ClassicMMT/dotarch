@@ -64,10 +64,52 @@ end
 
 local equalize_map = { "n", "<leader>re", equalize, { desc = "Equalize diff panes" } }
 
+local function set_side_highlights()
+  local hl = vim.api.nvim_set_hl
+  hl(0, "DiffviewOldLine", { bg = "#2a2225" })
+  hl(0, "DiffviewOldText", { bg = "#33272b" })
+  hl(0, "DiffviewNewLine", { bg = "#1f2922" })
+  hl(0, "DiffviewNewText", { bg = "#243127" })
+  hl(0, "DiffviewFiller", { fg = "NONE", bg = "NONE" })
+end
+
+-- Old side red, new side green, like the GitLab side-by-side view.
+-- The text colours stay close to the line colours, because Neovim pairs
+-- unrelated lines and then highlights almost every character in them.
+local side_winhl = {
+  a = table.concat({
+    "DiffAdd:DiffviewOldLine",
+    "DiffChange:DiffviewOldLine",
+    "DiffText:DiffviewOldText",
+    "DiffTextAdd:DiffviewOldText",
+    "DiffDelete:DiffviewFiller",
+  }, ","),
+  b = table.concat({
+    "DiffAdd:DiffviewNewLine",
+    "DiffChange:DiffviewNewLine",
+    "DiffText:DiffviewNewText",
+    "DiffTextAdd:DiffviewNewText",
+    "DiffDelete:DiffviewFiller",
+  }, ","),
+}
+
+local function style_diff_window(winid, ctx)
+  local winhl = side_winhl[ctx.symbol]
+  if not winhl or not ctx.layout_name:match "^diff2" then
+    return
+  end
+
+  set_side_highlights()
+  vim.wo[winid].winhl = winhl
+  vim.wo[winid].relativenumber = false
+  vim.api.nvim_win_call(winid, function()
+    vim.opt_local.fillchars:append { diff = " " }
+  end)
+end
+
 return {
-  "sindrets/diffview.nvim",
+  "dlyongemallo/diffview-plus.nvim",
   cmd = { "DiffviewOpen", "DiffviewFileHistory" },
-  dependencies = { "nvim-lua/plenary.nvim" },
   keys = {
     { "<leader>dd", toggle "DiffviewOpen", desc = "Toggle diffview working tree" },
     { "<leader>dv", toggle_base "DiffviewOpen %s...HEAD --imply-local", desc = "Toggle diffview changes" },
@@ -86,7 +128,9 @@ return {
       file_history_panel = { equalize_map },
     },
     hooks = {
-      diff_buf_win_enter = function(bufnr)
+      diff_buf_win_enter = function(bufnr, winid, ctx)
+        style_diff_window(winid, ctx)
+
         local map = function(lhs, rhs)
           vim.keymap.set({ "n", "x" }, lhs, rhs, { buffer = bufnr, silent = true })
         end
