@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Open, list and close Claude Code worker sessions, each in its own kitty window."""
+
+OVERVIEW = """\
+commands:
+  new NAME [TASK]   Open a worker session NAME in a new kitty window.
+  list              List the workers that cc-spawn opened, or all Claude sessions.
+  kill NAME         Close the window of worker NAME. Its session stops.
+
+Run "cc-spawn COMMAND --help" for the options of one command.
+
+examples:
+  cc-spawn new review-1 "Review the diff on this branch."
+  cc-spawn new review-1 --task-file /tmp/task.md --tools Read,Grep,Glob --no-mcp
+  cc-spawn list --here           workers on my workspace
+  cc-spawn list --all --here     all Claude sessions on my workspace
+  cc-spawn kill review-1
+
+A worker is a full interactive Claude Code session. Other sessions send
+messages to it by NAME with SendMessage. cc-spawn keeps no state file: it
+finds its workers by environment variables on their kitty processes.
+"""
+
+NEW_DESCRIPTION = """\
+Open a worker session NAME in a new kitty window and wait until it registers.
+The window opens on your workspace (or --workspace N).
+If that workspace is the one on the screen now, the window takes half of the
+largest tile there. Your own window splits last, and not below 1/4 of the
+workspace, so it stays the largest tile. The focus goes to the split tile for
+a moment, then comes back. On a workspace that is not on the screen, the
+focus does not change, and Hyprland chooses the tile to split.
+Defaults: model claude-opus-5-5, permission mode auto, all tools, all settings.
+Prints the name, session ID, claude PID, kitty PID and the options.
+Exit code 1 if a value is wrong. Then no window opens.
+"""
+
+LIST_DESCRIPTION = """\
+List the live workers that cc-spawn opened: name, kitty PID, claude PID,
+workspace and session ID. --json adds the options of each worker.
+With --all, list every live Claude session, also the ones that a person
+started by hand. The SPAWNED column tells which ones cc-spawn opened.
+"""
+
+KILL_DESCRIPTION = """\
+Close the kitty window of worker NAME. Its Claude session stops with the window.
+It closes only a window that cc-spawn opened. Get the results of the worker
+first: a closed worker cannot reply. Exit code 1 if no worker has that name.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+CLAUDE_DIR = os.path.expanduser("~/.claude")
+REGISTER_TIMEOUT_SECONDS = 30
+KILL_TIMEOUT_SECONDS = 5
+NEW_TILE_TIMEOUT_SECONDS = 10
+# The caller's tile (the orchestrator) does not split below this share of the workspace.
+CALLER_MIN_SHARE = 0.25
+# Workers always use Opus 5.5, independent of the default model in settings.
+DEFAULT_MODEL = "claude-opus-5-5"
+# cc-spawn sets these on each kitty process that it starts. --list and --kill find workers by them.
+MARKER_NAME_VARIABLE = "CC_SPAWN_NAME"
+MARKER_SESSION_VARIABLE = "CC_SPAWN_SESSION_ID"
+MARKER_CONFIG_VARIABLE = "CC_SPAWN_CONFIG"
+# A worker with --tools gets these tools too, so it can report to the orchestrator.
+MESSAGING_TOOLS = ["SendMessage", "ListAgents", "ToolSearch"]
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+SETTING_SOURCES = ["user", "project", "local"]
+TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+# With --task-file, the file goes to --append-system-prompt-file and this is the first prompt.
+TASK_FILE_FIRST_PROMPT = (
+    "Your task is in the text that cc-spawn appended to the end of your system prompt. "
+    "Start it now."
+)
+
+
+def read_sessions():
+    sessions = []
+    for path in glob.glob(os.path.join(CLAUDE_DIR, "sessions", "*.json")):
+        try:
+            with open(path) as session_file:
+                sessions.append(json.load(session_file))
+        except (OSError, ValueError):
+            continue
+    return sessions
+
+
+def is_pid_live(pid):
+    return pid is not None and os.path.exists(f"/proc/{pid}")
+
+
+def read_parent_pid(pid):
+    with open(f"/proc/{pid}/stat") as stat_file:
+        return int(stat_file.read().rsplit(")", 1)[1].split()[1])
+
+
+def find_caller_workspace():
+    """Return the workspace of the window that contains this process."""
+    clients = json.loads(subprocess.run(
+        ["hyprctl", "clients", "-j"], capture_output=True, text=True, check=True
+    ).stdout)
+    workspace_by_pid = {client["pid"]: client["workspace"]["id"] for client in clients}
+    pid = os.getpid()
+    while pid > 1:
+        if pid in workspace_by_pid:
+            return workspace_by_pid[pid]
+        pid = read_parent_pid(pid)
+    return None
+
+
+def lua_long_string(text):
+    level = 0
+    while f"]{'=' * level}]" in text:
+        level += 1
+    return f"[{'=' * level}[{text}]{'=' * level}]"
+
+
+def shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def read_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as cmdline_file:
+            return [part.decode(errors="replace") for part in cmdline_file.read().split(b"\0") if part]
+    except OSError:
+        return []
+
+
+def read_window_workspaces():
+    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+    if result.returncode != 0:
+        return {}
+    return {client["pid"]: client["workspace"]["id"] for client in json.loads(result.stdout)}
+
+
+def read_environment(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as environ_file:
+            entries = environ_file.read().split(b"\0")
+    except OSError:
+        return {}
+    environment = {}
+    for entry in entries:
+        key, separator, value = entry.decode(errors="replace").partition("=")
+        if separator:
+            environment[key] = value
+    return environment
+
+
+def find_spawned_workers():
+    """Return the live kitty windows that cc-spawn opened.
+
+    cc-spawn starts each kitty process with the environment variables
+    MARKER_NAME_VARIABLE and MARKER_SESSION_VARIABLE. They identify the window.
+    """
+    workspace_by_pid = read_window_workspaces()
+    claude_pid_by_session_id = {
+        session.get("sessionId"): session.get("pid")
+        for session in read_sessions() if is_pid_live(session.get("pid"))
+    }
+    workers = []
+    for proc_dir in glob.glob("/proc/[0-9]*"):
+        pid = proc_dir[len("/proc/"):]
+        argv = read_cmdline(pid)
+        if not argv or os.path.basename(argv[0]) != "kitty":
+            continue
+        environment = read_environment(pid)
+        if MARKER_SESSION_VARIABLE not in environment:
+            continue
+        kitty_pid = int(pid)
+        session_id = environment[MARKER_SESSION_VARIABLE]
+        try:
+            config = json.loads(environment.get(MARKER_CONFIG_VARIABLE, "{}"))
+        except ValueError:
+            config = {}
+        workers.append({
+            "name": environment.get(MARKER_NAME_VARIABLE),
+            "kitty_pid": kitty_pid,
+            "claude_pid": claude_pid_by_session_id.get(session_id),
+            "session_id": session_id,
+            "workspace": workspace_by_pid.get(kitty_pid),
+            **config,
+        })
+    workers.sort(key=lambda worker: worker["name"])
+    return workers
+
+
+def find_window_pid(pid, window_pids):
+    """Return the PID of the window process that contains pid, or None."""
+    while pid and pid > 1:
+        if pid in window_pids:
+            return pid
+        try:
+            pid = read_parent_pid(pid)
+        except OSError:
+            return None
+    return None
+
+
+def find_all_sessions():
+    """Return every live Claude session, with its window and workspace."""
+    workspace_by_pid = read_window_workspaces()
+    worker_by_session_id = {worker["session_id"]: worker for worker in find_spawned_workers()}
+    rows = []
+    for session in read_sessions():
+        claude_pid = session.get("pid")
+        if not is_pid_live(claude_pid):
+            continue
+        session_id = session.get("sessionId")
+        worker = worker_by_session_id.get(session_id)
+        if worker:
+            rows.append({**worker, "spawned": True})
+            continue
+        window_pid = find_window_pid(claude_pid, workspace_by_pid)
+        rows.append({
+            "name": session.get("name"),
+            "kitty_pid": window_pid,
+            "claude_pid": claude_pid,
+            "session_id": session_id,
+            "workspace": workspace_by_pid.get(window_pid),
+            "spawned": False,
+        })
+    rows.sort(key=lambda row: row["name"] or "")
+    return rows
+
+
+def list_sessions(args):
+    rows = find_all_sessions() if args.all else find_spawned_workers()
+    workspace = args.workspace
+    if args.here:
+        workspace = find_caller_workspace()
+        if workspace is None:
+            print("cc-spawn: cannot find the workspace of this session; use --workspace", file=sys.stderr)
+            return 1
+    if workspace is not None:
+        rows = [row for row in rows if row["workspace"] == workspace]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    columns = ["name", "kitty_pid", "claude_pid", "workspace", "session_id"]
+    if args.all:
+        columns.insert(1, "spawned")
+    headers = [column.upper() for column in columns]
+    table = [headers] + [
+        [str(row.get(key)) if row.get(key) is not None else "-" for key in columns]
+        for row in rows
+    ]
+    widths = [max(len(row[i]) for row in table) for i in range(len(headers))]
+    for row in table:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    return 0
+
+
+def kill_worker(name):
+    """Close the kitty window of a worker. Claude Code stops with the window."""
+    matches = [worker for worker in find_spawned_workers() if worker["name"] == name]
+    if not matches:
+        print(f"cc-spawn: no window that cc-spawn opened has the name {name!r}", file=sys.stderr)
+        return 1
+    for worker in matches:
+        os.kill(worker["kitty_pid"], signal.SIGTERM)
+    deadline = time.monotonic() + KILL_TIMEOUT_SECONDS
+    while time.monotonic() < deadline and any(is_pid_live(w["kitty_pid"]) for w in matches):
+        time.sleep(0.2)
+    for worker in matches:
+        if is_pid_live(worker["kitty_pid"]):
+            print(f"cc-spawn: kitty pid {worker['kitty_pid']} did not stop", file=sys.stderr)
+            return 1
+        print(f"closed {name}  kitty pid {worker['kitty_pid']}  session {worker['session_id']}")
+    return 0
+
+
+def read_tiled_windows(workspace):
+    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+    if result.returncode != 0:
+        return []
+    return [
+        client for client in json.loads(result.stdout)
+        if client["workspace"]["id"] == workspace and client.get("mapped", True)
+        and not client.get("floating") and not client.get("hidden")
+    ]
+
+
+def choose_tile_to_split(tiles):
+    """Return the tile that the new window must split, or None.
+
+    The largest tile splits. The caller's own tile (the orchestrator) loses a
+    tie, and it splits only while it is larger than 1/4 of the tiled area.
+    Thus the orchestrator stays at 1/4 and the workers share the rest.
+    """
+    if not tiles:
+        return None
+    caller_pid = find_window_pid(os.getpid(), {tile["pid"] for tile in tiles})
+    total_area = sum(tile["size"][0] * tile["size"][1] for tile in tiles)
+
+    def area(tile):
+        return tile["size"][0] * tile["size"][1]
+
+    # Gaps and borders make equal tiles differ by some pixels, so the limit
+    # has a margin and the sizes compare in steps of 5% of the tiled area.
+    candidates = [
+        tile for tile in tiles
+        if tile["pid"] != caller_pid or len(tiles) == 1
+        or area(tile) > total_area * CALLER_MIN_SHARE * 1.2
+    ]
+    return max(candidates, key=lambda tile: (round(area(tile) / total_area * 20),
+                                             tile["pid"] != caller_pid))
+
+
+def read_active_workspace():
+    result = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True)
+    try:
+        return json.loads(result.stdout).get("id")
+    except ValueError:
+        return None
+
+
+def read_active_window_address():
+    result = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True)
+    try:
+        return json.loads(result.stdout).get("address")
+    except ValueError:
+        return None
+
+
+def focus_window(address):
+    subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})'],
+                   capture_output=True, text=True)
+
+
+def wait_for_new_tile(workspace, addresses_before):
+    """Wait until a new tile is on the workspace, so it splits the focused tile."""
+    deadline = time.monotonic() + NEW_TILE_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if any(tile["address"] not in addresses_before for tile in read_tiled_windows(workspace)):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def validate_spawn_args(args):
+    """Return an error message for a wrong value, or None. No window is open yet."""
+    if args.task and args.task_file:
+        return "give TASK or --task-file, not both"
+    if args.task_file and not os.access(args.task_file, os.R_OK):
+        return f"cannot read the task file {args.task_file!r}"
+    if args.task_file and not os.path.isfile(args.task_file):
+        return f"the task file {args.task_file!r} is not a file"
+    if not os.path.isdir(args.cwd):
+        return f"the working directory {args.cwd!r} does not exist"
+    if args.effort is not None and args.effort not in EFFORT_LEVELS:
+        return f"--effort must be one of {', '.join(EFFORT_LEVELS)}, not {args.effort!r}"
+    if args.setting_sources is not None:
+        sources = [source.strip() for source in args.setting_sources.split(",") if source.strip()]
+        unknown = [source for source in sources if source not in SETTING_SOURCES]
+        if not sources or unknown:
+            return (f"--setting-sources must be a comma-separated subset of "
+                    f"{', '.join(SETTING_SOURCES)}, not {args.setting_sources!r}")
+    if args.tools is not None:
+        tools = [tool.strip() for tool in args.tools.split(",") if tool.strip()]
+        wrong = [tool for tool in tools if not TOOL_NAME_PATTERN.match(tool)]
+        if not tools or wrong:
+            return (f"--tools must be comma-separated tool names such as Read,Grep,Glob, "
+                    f"with no rule pattern, not {args.tools!r}")
+    return None
+
+
+def build_claude_args(args, session_id):
+    """Return the claude arguments and the config that --list shows."""
+    claude_args = ["-n", args.name, "--session-id", session_id, "--model", args.model]
+    config = {"model": args.model, "tools": None, "permission_mode": "auto",
+              "setting_sources": None, "effort": args.effort,
+              "no_mcp": args.no_mcp, "no_skills": args.no_skills,
+              "task_file": os.path.abspath(args.task_file) if args.task_file else None}
+    if args.tools is not None:
+        tools = [tool.strip() for tool in args.tools.split(",") if tool.strip()]
+        tools += [tool for tool in MESSAGING_TOOLS if tool not in tools]
+        tool_list = ",".join(tools)
+        # --tools removes the other built-in tools from the context. dontAsk
+        # refuses each call that --allowedTools does not allow, with no prompt.
+        claude_args += ["--tools", tool_list, "--allowedTools", tool_list, "--permission-mode", "dontAsk"]
+        config.update(tools=tools, permission_mode="dontAsk")
+    else:
+        claude_args += ["--permission-mode", "auto"]
+    if args.setting_sources is not None:
+        sources = ",".join(source.strip() for source in args.setting_sources.split(",") if source.strip())
+        claude_args += ["--setting-sources", sources]
+        config["setting_sources"] = sources.split(",")
+    if args.effort:
+        claude_args += ["--effort", args.effort]
+    if args.no_mcp:
+        # --strict-mcp-config with no --mcp-config starts no configured MCP server.
+        # --tools does not affect MCP tools, so "mcp__*" also removes the other ones.
+        claude_args += ["--strict-mcp-config", "--disallowedTools", "mcp__*"]
+    if args.no_skills:
+        claude_args += ["--disable-slash-commands"]
+    if args.task_file:
+        claude_args += ["--append-system-prompt-file", os.path.abspath(args.task_file)]
+    prompt = TASK_FILE_FIRST_PROMPT if args.task_file else args.task
+    if prompt:
+        # "--" ends the options. Without it, a list flag such as --tools or
+        # --disallowedTools takes the prompt as one more value.
+        claude_args += ["--", prompt]
+    return claude_args, config
+
+
+def main():
+    formatter = argparse.RawDescriptionHelpFormatter
+    parser = argparse.ArgumentParser(
+        prog="cc-spawn", description=__doc__, epilog=OVERVIEW, formatter_class=formatter)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    new = commands.add_parser("new", help="open a worker session in a new kitty window",
+                              description=NEW_DESCRIPTION, formatter_class=formatter)
+    new.add_argument("name", metavar="NAME",
+                     help="session name; other sessions send messages to it by this name")
+    new.add_argument("task", metavar="TASK", nargs="?",
+                     help="first prompt of the worker (short text; for long text use --task-file)")
+    new.add_argument("--task-file", metavar="PATH",
+                     help="read the task from PATH, in place of TASK. Use it for long text: "
+                          "the text does not go on a command line")
+    new.add_argument("--cwd", metavar="DIR", default=os.getcwd(),
+                     help="working directory of the worker (default: the current directory). "
+                          "It must be a trusted directory, not ~")
+    new.add_argument("--workspace", metavar="N", type=int,
+                     help="open the window on workspace N (default: your workspace)")
+    new.add_argument("--model", metavar="MODEL", default=DEFAULT_MODEL,
+                     help=f"model of the worker (default: {DEFAULT_MODEL})")
+    new.add_argument("--effort", metavar="LEVEL",
+                     help="effort level: " + ", ".join(EFFORT_LEVELS) + " (default: your setting)")
+    new.add_argument("--tools", metavar="LIST",
+                     help="give the worker only these built-in tools, for example Read,Grep,Glob. "
+                          "SendMessage, ListAgents and ToolSearch are added, so it can report. "
+                          "Permission mode becomes dontAsk: other tool calls fail with no prompt")
+    new.add_argument("--setting-sources", "--settings-sources", metavar="LIST",
+                     help="load only these settings: a comma-separated subset of user, project, "
+                          "local (default: all). Leave out user to skip your personal settings and hooks")
+    new.add_argument("--no-mcp", action="store_true",
+                     help="start no MCP server and remove all MCP tools")
+    new.add_argument("--no-skills", action="store_true",
+                     help="disable all skills and slash commands")
+    new.add_argument("--json", action="store_true", help="print the result as JSON")
+
+    listing = commands.add_parser("list", help="list workers, or all Claude sessions",
+                                  description=LIST_DESCRIPTION, formatter_class=formatter)
+    listing.add_argument("--all", action="store_true",
+                         help="list every live Claude session, not only the cc-spawn workers")
+    where = listing.add_mutually_exclusive_group()
+    where.add_argument("--here", action="store_true", help="only the sessions on your workspace")
+    where.add_argument("--workspace", metavar="N", type=int, help="only the sessions on workspace N")
+    listing.add_argument("--json", action="store_true", help="print the list as JSON")
+
+    kill = commands.add_parser("kill", help="close the window of a worker",
+                               description=KILL_DESCRIPTION, formatter_class=formatter)
+    kill.add_argument("name", metavar="NAME", help="name of the worker to close")
+
+    args = parser.parse_args()
+    if args.command == "list":
+        return list_sessions(args)
+    if args.command == "kill":
+        return kill_worker(args.name)
+    if args.command != "new":
+        parser.print_help()
+        return 1
+
+    error = validate_spawn_args(args)
+    if error:
+        print(f"cc-spawn: {error}", file=sys.stderr)
+        return 1
+
+    live_names = {
+        session.get("name") for session in read_sessions() if is_pid_live(session.get("pid"))
+    }
+    if args.name in live_names:
+        print(f"cc-spawn: a live session is already named {args.name!r}", file=sys.stderr)
+        return 1
+
+    workspace = args.workspace if args.workspace is not None else find_caller_workspace()
+    if workspace is None:
+        print("cc-spawn: cannot find the workspace of this session; use --workspace", file=sys.stderr)
+        return 1
+
+    session_id = str(uuid.uuid4())
+    claude_args, config = build_claude_args(args, session_id)
+    environment_args = [
+        "env",
+        f"{MARKER_NAME_VARIABLE}={args.name}",
+        f"{MARKER_SESSION_VARIABLE}={session_id}",
+        f"{MARKER_CONFIG_VARIABLE}={json.dumps(config, separators=(',', ':'))}",
+    ]
+    kitty_args = ["kitty", "--working-directory", os.path.abspath(args.cwd)]
+    # exec (and env, which also execs) keep the kitty PID equal to the PID that
+    # Hyprland records, so the window rules apply.
+    shell_command = "exec " + " ".join(
+        shell_quote(arg) for arg in environment_args + kitty_args + ["claude"] + claude_args
+    )
+    lua = (
+        f"hl.dsp.exec_cmd({lua_long_string(shell_command)}, "
+        f'{{ workspace = "{workspace} silent", no_initial_focus = true }})'
+    )
+    # dwindle splits the focused window. Focus the largest tile first, so that
+    # the tiles stay approximately equal, then give the focus back.
+    # A focus change on a different workspace shows that workspace, so the
+    # tile choice applies only to the workspace that Peter looks at now.
+    previous_address = None
+    tiles_before = []
+    if workspace == read_active_workspace():
+        previous_address = read_active_window_address()
+        tiles_before = read_tiled_windows(workspace)
+        tile_to_split = choose_tile_to_split(tiles_before)
+        if tile_to_split:
+            focus_window(tile_to_split["address"])
+    try:
+        result = subprocess.run(["hyprctl", "dispatch", lua], capture_output=True, text=True)
+        if previous_address and result.returncode == 0 and result.stdout.strip() == "ok":
+            wait_for_new_tile(workspace, {tile["address"] for tile in tiles_before})
+    finally:
+        if previous_address:
+            focus_window(previous_address)
+    if result.returncode != 0 or result.stdout.strip() != "ok":
+        print(f"cc-spawn: hyprctl dispatch failed: {result.stdout.strip()} {result.stderr.strip()}",
+              file=sys.stderr)
+        return 1
+
+    deadline = time.monotonic() + REGISTER_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        for session in read_sessions():
+            if session.get("sessionId") == session_id:
+                claude_pid = session.get("pid")
+                info = {
+                    "name": session.get("name"),
+                    "session_id": session_id,
+                    "claude_pid": claude_pid,
+                    "kitty_pid": read_parent_pid(claude_pid),
+                    "workspace": workspace,
+                    "cwd": session.get("cwd"),
+                    **config,
+                }
+                print(json.dumps(info) if args.json else
+                      f"{info['name']}  session {session_id}  claude pid {claude_pid}  "
+                      f"kitty pid {info['kitty_pid']}  workspace {workspace}")
+                return 0
+        time.sleep(0.5)
+    closed = close_windows_of_session(session_id)
+    print(f"cc-spawn: session {session_id} did not register in {REGISTER_TIMEOUT_SECONDS}s, "
+          f"so cc-spawn {'closed' if closed else 'could not find'} its window. A startup dialog "
+          f"can stop a session, for example the folder trust question. Use --cwd with a "
+          f"trusted directory.", file=sys.stderr)
+    return 1
+
+
+def close_windows_of_session(session_id):
+    """Close the cc-spawn window of session_id. Return True if one closed."""
+    windows = [w for w in find_spawned_workers() if w["session_id"] == session_id]
+    for window in windows:
+        os.kill(window["kitty_pid"], signal.SIGTERM)
+    deadline = time.monotonic() + KILL_TIMEOUT_SECONDS
+    while time.monotonic() < deadline and any(is_pid_live(w["kitty_pid"]) for w in windows):
+        time.sleep(0.2)
+    return bool(windows) and not any(is_pid_live(w["kitty_pid"]) for w in windows)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
