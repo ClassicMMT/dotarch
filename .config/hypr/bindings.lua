@@ -59,6 +59,11 @@ o.bind("SUPER + ALT + J", "Grow window height", hl.dsp.window.resize({ x = 0, y 
 o.bind("SUPER + E", "Equalize columns", "~/.config/hypr/scripts/gridify-columns")
 
 
+-- Move the focused workspace to the next monitor, with wrap-around
+local move_workspace = require("hypr.move_workspace")
+o.bind("SUPER + N", "Move workspace to next monitor", move_workspace.to_next_monitor)
+
+
 -- hyprwhspr - Toggle mode
 -- Press once to start, press again to stop
 o.bind("SUPER + D", "Speech-to-text", "/usr/lib/hyprwhspr/config/hyprland/hyprwhspr-tray.sh record")
