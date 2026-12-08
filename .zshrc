@@ -7,7 +7,9 @@ fi
 
 alias python="python3"
 open() {
-    nohup nautilus "$@" > /dev/null 2>&1 &!
+    for target in "${@:-.}"; do
+        nohup xdg-open "$target" > /dev/null 2>&1 &!
+    done
 }
 
 alias lg="lazygit"
