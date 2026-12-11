@@ -24,3 +24,4 @@ hl.monitor({ output = "desc:LG Electronics LG TV", mode = "3840x2160@30", positi
 hl.monitor({ output = "eDP-1", mode = "1920x1200@60.00", position = "1088x96", scale = 1.00 })
 hl.monitor({ output = "HDMI-A-1", mode = "3440x1440@99.98", position = "3040x96", scale = 1.00 })
 hl.monitor({ output = "DP-3", mode = "1920x1200@60", position = "4960x0", scale = 1.00 })
+hl.monitor({ output = "desc:Samsung Electric Company LS49A950U", mode = "5120x1440@120", position = "3008x0", scale = 1.00 })
