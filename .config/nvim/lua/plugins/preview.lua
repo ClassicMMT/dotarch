@@ -1,5 +1,5 @@
 return {
-  "https://git.barrettruth.com/barrettruth/preview.nvim",
+  "barrettruth/preview.nvim",
   ft = { "markdown", "rst" },
   init = function()
     vim.g.preview = {
