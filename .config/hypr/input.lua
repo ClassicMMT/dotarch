@@ -58,6 +58,12 @@ hl.device({
   scroll_factor = 1.0,
 })
 
+hl.device({
+  name = "logi-m196-mouse",
+  natural_scroll = true,
+  scroll_factor = 1.0,
+})
+
 -- Scroll nicely in the terminal
 o.window("(Alacritty|kitty|foot)", { scroll_touchpad = 3 })
 o.window("com.mitchellh.ghostty", { scroll_touchpad = 0.2 })
