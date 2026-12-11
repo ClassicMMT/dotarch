@@ -23,12 +23,7 @@ finds its workers by environment variables on their kitty processes.
 
 NEW_DESCRIPTION = """\
 Open a worker session NAME in a new kitty window and wait until it registers.
-The window opens on your workspace (or --workspace N).
-If that workspace is the one on the screen now, the window takes half of the
-largest tile there. Your own window splits last, and not below 1/4 of the
-workspace, so it stays the largest tile. The focus goes to the split tile for
-a moment, then comes back. On a workspace that is not on the screen, the
-focus does not change, and Hyprland chooses the tile to split.
+The window opens on your workspace (or --workspace N). The focus does not move.
 Defaults: model claude-opus-5-5, permission mode auto, all tools, all settings.
 Prints the name, session ID, claude PID, kitty PID and the options.
 Exit code 1 if a value is wrong. Then no window opens.
@@ -61,9 +56,6 @@ import uuid
 CLAUDE_DIR = os.path.expanduser("~/.claude")
 REGISTER_TIMEOUT_SECONDS = 30
 KILL_TIMEOUT_SECONDS = 5
-NEW_TILE_TIMEOUT_SECONDS = 10
-# The caller's tile (the orchestrator) does not split below this share of the workspace.
-CALLER_MIN_SHARE = 0.25
 # Workers always use Opus 5.5, independent of the default model in settings.
 DEFAULT_MODEL = "claude-opus-5-5"
 # cc-spawn sets these on each kitty process that it starts. --list and --kill find workers by them.
@@ -279,74 +271,6 @@ def kill_worker(name):
     return 0
 
 
-def read_tiled_windows(workspace):
-    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
-    if result.returncode != 0:
-        return []
-    return [
-        client for client in json.loads(result.stdout)
-        if client["workspace"]["id"] == workspace and client.get("mapped", True)
-        and not client.get("floating") and not client.get("hidden")
-    ]
-
-
-def choose_tile_to_split(tiles):
-    """Return the tile that the new window must split, or None.
-
-    The largest tile splits. The caller's own tile (the orchestrator) loses a
-    tie, and it splits only while it is larger than 1/4 of the tiled area.
-    Thus the orchestrator stays at 1/4 and the workers share the rest.
-    """
-    if not tiles:
-        return None
-    caller_pid = find_window_pid(os.getpid(), {tile["pid"] for tile in tiles})
-    total_area = sum(tile["size"][0] * tile["size"][1] for tile in tiles)
-
-    def area(tile):
-        return tile["size"][0] * tile["size"][1]
-
-    # Gaps and borders make equal tiles differ by some pixels, so the limit
-    # has a margin and the sizes compare in steps of 5% of the tiled area.
-    candidates = [
-        tile for tile in tiles
-        if tile["pid"] != caller_pid or len(tiles) == 1
-        or area(tile) > total_area * CALLER_MIN_SHARE * 1.2
-    ]
-    return max(candidates, key=lambda tile: (round(area(tile) / total_area * 20),
-                                             tile["pid"] != caller_pid))
-
-
-def read_active_workspace():
-    result = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True)
-    try:
-        return json.loads(result.stdout).get("id")
-    except ValueError:
-        return None
-
-
-def read_active_window_address():
-    result = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True)
-    try:
-        return json.loads(result.stdout).get("address")
-    except ValueError:
-        return None
-
-
-def focus_window(address):
-    subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})'],
-                   capture_output=True, text=True)
-
-
-def wait_for_new_tile(workspace, addresses_before):
-    """Wait until a new tile is on the workspace, so it splits the focused tile."""
-    deadline = time.monotonic() + NEW_TILE_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if any(tile["address"] not in addresses_before for tile in read_tiled_windows(workspace)):
-            return True
-        time.sleep(0.1)
-    return False
-
-
 def validate_spawn_args(args):
     """Return an error message for a wrong value, or None. No window is open yet."""
     if args.task and args.task_file:
@@ -507,25 +431,7 @@ def main():
         f"hl.dsp.exec_cmd({lua_long_string(shell_command)}, "
         f'{{ workspace = "{workspace} silent", no_initial_focus = true }})'
     )
-    # dwindle splits the focused window. Focus the largest tile first, so that
-    # the tiles stay approximately equal, then give the focus back.
-    # A focus change on a different workspace shows that workspace, so the
-    # tile choice applies only to the workspace that Peter looks at now.
-    previous_address = None
-    tiles_before = []
-    if workspace == read_active_workspace():
-        previous_address = read_active_window_address()
-        tiles_before = read_tiled_windows(workspace)
-        tile_to_split = choose_tile_to_split(tiles_before)
-        if tile_to_split:
-            focus_window(tile_to_split["address"])
-    try:
-        result = subprocess.run(["hyprctl", "dispatch", lua], capture_output=True, text=True)
-        if previous_address and result.returncode == 0 and result.stdout.strip() == "ok":
-            wait_for_new_tile(workspace, {tile["address"] for tile in tiles_before})
-    finally:
-        if previous_address:
-            focus_window(previous_address)
+    result = subprocess.run(["hyprctl", "dispatch", lua], capture_output=True, text=True)
     if result.returncode != 0 or result.stdout.strip() != "ok":
         print(f"cc-spawn: hyprctl dispatch failed: {result.stdout.strip()} {result.stderr.strip()}",
               file=sys.stderr)
