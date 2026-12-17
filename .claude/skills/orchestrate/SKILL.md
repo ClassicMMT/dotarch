@@ -34,6 +34,9 @@ Run `cc-spawn --help` and `cc-spawn COMMAND --help` for all options.
   worker session stops with the window. It closes only a window that
   `cc-spawn` opened. Use it to remove a worker, for example when its
   context is too large. Then you can start a new worker with `cc-spawn new`.
+  Always add `--wipe-if-unused`. Then `cc-spawn` also moves the transcript of
+  the worker out of the transcript list, but only if no person gave input to
+  the worker. `cc-spawn` makes that decision and prints the result.
 - `SendMessage` with `to: NAME` sends a task to a worker.
   Use `notify_when_idle: true` to get one notice when the worker stops.
 - `cc-context [--json] [NAME]` gives the context size of each live session
@@ -77,5 +80,7 @@ home directory `~`. Use a repository, for example `~/repos/datamasque`.
 - Do not close a worker window unless Peter asks, or unless the worker is
   near the context limit that Peter gives.
 - Before you close a worker, get its results. A closed worker cannot reply.
+- Close a worker only with `cc-spawn kill NAME --wipe-if-unused`. Do not
+  remove or move transcript files by other means.
 - Peter's global rules apply to you and to each worker. Write the rules that
   a task needs (for example the `glab --hostname` rule) into that task.
